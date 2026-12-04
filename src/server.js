@@ -1,4 +1,3 @@
-
 const express = require('express');
 const { digest, generateSalt } = require('@sd-jwt/crypto-nodejs');
 const { decodeSdJwt, getClaims } = require('@sd-jwt/decode');
@@ -7,6 +6,8 @@ const axios = require('axios');
 const { SDJwtVcInstance } = require('@sd-jwt/sd-jwt-vc');
 const swaggerJsdoc = require('swagger-jsdoc');
 const swaggerUi = require('swagger-ui-express');
+const { SDJWTException } = require('@sd-jwt/utils');
+const { verificationFailure } = require('./verification-outcome');
 
 const app = express();
 
@@ -65,7 +66,8 @@ function describePresentation(sdjwt) {
 
 async function fetchDIDDocument(did) {
   const response = await axios.get(
-    `${process.env.DID_RESOLVER}/1.0/identifiers/${encodeURIComponent(did)}`
+    `${process.env.DID_RESOLVER}/1.0/identifiers/${encodeURIComponent(did)}`,
+    { timeout: 5000, maxRedirects: 0, maxContentLength: 1048576 }
   );
 
   return response.data?.didDocument ?? response.data;
@@ -228,12 +230,8 @@ function createVerifier() {
           Buffer.from(sig, 'base64url')
         );
       } catch (error) {
-        console.error(
-          'Issuer signature verification failed:',
-          error.message
-        );
-
-        return false;
+        // Resolver/transport failures do not establish an invalid signature.
+        throw error;
       }
     }
   };
@@ -385,41 +383,20 @@ app.post('/issue', async (req, res) => {
 // ------------------------------------------------------------
 
 app.post('/verify', async (req, res) => {
-  const {
-    sdjwt,
-    disclosureFrame,
-    verifyKeyBinding = false,
-    nonce,
-    aud
-  } = req.body;
-
+  const { sdjwt, disclosureFrame, verifyKeyBinding = false, nonce, aud } = req.body;
+  if (typeof sdjwt !== 'string' || !sdjwt ||
+      (disclosureFrame !== undefined && (!Array.isArray(disclosureFrame) || disclosureFrame.some(x => typeof x !== 'string'))) ||
+      typeof verifyKeyBinding !== 'boolean' ||
+      (verifyKeyBinding && (typeof nonce !== 'string' || !nonce || typeof aud !== 'string' || !aud))) {
+    return res.status(400).json({code:'INVALID_VERIFICATION_REQUEST'});
+  }
   try {
-    if (typeof sdjwt !== 'string' || !sdjwt) {
-      throw new Error('sdjwt required');
-    }
-
-    if (verifyKeyBinding && (!nonce || !aud)) {
-      throw new Error('nonce and aud required');
-    }
-
-    logVerification('start', {
-      verifyKeyBinding: !!verifyKeyBinding,
-      ...describePresentation(sdjwt)
-    });
-
+    if (typeof sdjwt !== 'string' || !sdjwt) throw new Error('sdjwt required');
+    if (verifyKeyBinding && (!nonce || !aud)) throw new Error('nonce and aud required');
     const issuerJwt = sdjwt.split('~')[0];
     const issuerParts = issuerJwt.split('.');
-
-    if (issuerParts.length !== 3) {
-      throw new Error('Invalid issuer JWT');
-    }
-
-    const issuerPayload = JSON.parse(
-      Buffer.from(issuerParts[1], 'base64url').toString('utf8')
-    );
-
-    // Verify the holder's KB-JWT signature using the
-    // confirmation key from the issuer-signed credential.
+    if (issuerParts.length !== 3) throw new Error('Invalid issuer JWT');
+    const issuerPayload = JSON.parse(Buffer.from(issuerParts[1], 'base64url').toString('utf8'));
     const kbVerifier = async (data, sig) => {
       const [encodedHeader] = data.split('.');
 
@@ -428,15 +405,13 @@ app.post('/verify', async (req, res) => {
       );
 
       if (header.alg !== 'ES256') {
-        throw new Error('Unsupported key binding algorithm');
+        throw new SDJWTException('Invalid Key Binding Jwt');
       }
 
       const jwk = await resolveHolderJwk(issuerPayload.cnf);
 
       if (jwk.kty !== 'EC' || jwk.crv !== 'P-256') {
-        throw new Error(
-          'Key binding key must be EC P-256'
-        );
+        throw new SDJWTException('Invalid Key Binding Jwt');
       }
 
       const valid = crypto.verify(
@@ -459,98 +434,36 @@ app.post('/verify', async (req, res) => {
 
       return valid;
     };
-
     const instance = new SDJwtVcInstance({
-      ...createVerifier(),
-      hasher: digest,
-      hashAlg: 'sha-256',
-      saltGenerator: generateSalt,
-      kbVerifier,
-      statusListFetcher: async uri => (
-        await axios.get(uri, {
-          headers: {
-            Accept: 'application/statuslist+jwt'
-          }
-        })
-      ).data
+      ...createVerifier(), hasher: digest, hashAlg: 'sha-256',
+      saltGenerator: generateSalt, kbVerifier,
+      statusListFetcher: async uri => (await axios.get(uri, {
+        headers: { Accept: 'application/statuslist+jwt' },
+        timeout: 5000, maxRedirects: 0, maxContentLength: 2097152
+      })).data
     });
-
     const decoded = await decodeSdJwt(sdjwt, digest);
-
-    const claims = await getClaims(
-      decoded.jwt.payload,
-      decoded.disclosures,
-      digest
-    );
-
-    const requiredKeys = Array.isArray(disclosureFrame)
-      ? [...disclosureFrame, 'vct']
-      : ['vct'];
-
-    // The library must validate issuer signature,
-    // disclosures, KB signature and SD hash.
-    const token = await instance.verify(
-      sdjwt,
-      requiredKeys,
-      verifyKeyBinding
-    );
-
-    logVerification('library_result', {
-      resultKeys: Object.keys(token ?? {}),
-      decodedKeys: Object.keys(decoded ?? {}),
-      resultHasKb: !!token?.kb,
-      decodedHasKb: !!decoded?.kb
+    const claims = await getClaims(decoded.jwt.payload, decoded.disclosures, digest);
+    const requiredKeys = Array.isArray(disclosureFrame) ? [...disclosureFrame, 'vct'] : ['vct'];
+    const token = await instance.verify(sdjwt, {
+      requiredClaimKeys: requiredKeys,
+      ...(verifyKeyBinding ? {keyBindingNonce: nonce} : {})
     });
-
     if (verifyKeyBinding) {
-      // Different library versions can expose the KB-JWT
-      // in different result objects.
-      // This fallback is safe only if instance.verify()
-      // has already performed KB signature/hash validation.
-      const kb = token?.kb ?? decoded?.kb ?? decoded.kbJwt;
-
-      if (!kb) {
-        throw new Error('Key binding missing');
-      }
-
-      if (kb.payload?.nonce !== nonce) {
-        throw new Error('Nonce not valid');
-      }
-
-      if (kb.payload?.aud !== aud) {
-        throw new Error('Audience not valid');
-      }
+      if (!token.kb) throw new SDJWTException('Key Binding JWT not exist');
+      if (token.kb.payload.nonce !== nonce) throw new SDJWTException('Verify Error: Invalid Nonce');
+      if (token.kb.payload.aud !== aud) throw new SDJWTException('Verify Error: Invalid Audience');
     }
-
-    logVerification('success', {
-      verifyKeyBinding: !!verifyKeyBinding
-    });
-
-    res.json({
-      claims,
-      result: {
-        isValid: true,
-        isValidJwtPayload: !!token.payload,
-        isSignatureValid: true,
-        isStatusValid: true,
-        areRequiredClaimsIncluded: true,
-        isKeyBindingValid:
-          !verifyKeyBinding || !!(token?.kb ?? decoded?.kb?? decoded?.kbJwt),
-        containsExpectedKeyBinding:
-          !verifyKeyBinding || !!(token?.kb ?? decoded?.kb?? decoded?.kbJwt)
-      }
-    });
+    res.json({ claims, result: {
+      isValid: true, isValidJwtPayload: !!token.payload, isSignatureValid: true,
+      isStatusValid: true, areRequiredClaimsIncluded: true,
+      isKeyBindingValid: !verifyKeyBinding || !!token.kb,
+      containsExpectedKeyBinding: !verifyKeyBinding || !!token.kb
+    }});
   } catch (error) {
-    console.error(JSON.stringify({
-      event: 'sdjwt.verify',
-      stage: 'failure',
-      error: error.message,
-      name: error.name
-    }));
-
-    res.status(400).json({
-      error: error.message
-    });
+    const failure = verificationFailure(error);
+    console.info(JSON.stringify({event:'sdjwt.verify',outcome:failure.code}));
+    res.status(failure.status).json(failure.body);
   }
 });
 
@@ -652,7 +565,8 @@ app.get('/isAlive', (_req, res) => {
   res.sendStatus(200);
 });
 
-app.listen(
+if (require.main === module) app.listen(
   Number(process.env.PORT || 8080),
   () => console.info('SD-JWT service listening')
 );
+module.exports = app;
